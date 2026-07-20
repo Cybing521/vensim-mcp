@@ -10,3 +10,4 @@ dist/
 vensim.err
 *.vdf
 *.vdfx
+*.3vmfx

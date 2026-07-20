@@ -9,9 +9,7 @@ import re
 
 
 SKETCH_MARKER = r"\\\---///"
-EQUATION_RE = re.compile(
-    r"(?ms)^([^\n=]+?)\s*=\s*(.*?)\n\s*~\s*([^\n]*)\n\s*~\s*(.*?)\s*\|\s*$"
-)
+EQUATION_RE = re.compile(r"(?ms)^([^\n=]+?)\s*=\s*(.*?)\n\s*~\s*([^\n]*)\n\s*~\s*(.*?)\s*\|\s*$")
 
 
 @dataclass
@@ -175,6 +173,54 @@ def _overlap(left: SketchObject, right: SketchObject) -> bool:
     return lx0 < rx1 and lx1 > rx0 and ly0 < ry1 and ly1 > ry0
 
 
+def _arrow_points(
+    arrow: SketchArrow, objects: dict[int, SketchObject]
+) -> list[tuple[float, float]]:
+    source = objects[arrow.source_id]
+    target = objects[arrow.target_id]
+    start = (source.x, source.y)
+    end = (target.x, target.y)
+    control = arrow.control_points[0] if arrow.control_points else None
+    if control is None:
+        return [
+            (start[0] + (end[0] - start[0]) * step / 20, start[1] + (end[1] - start[1]) * step / 20)
+            for step in range(21)
+        ]
+    return [
+        (
+            (1 - step / 20) ** 2 * start[0]
+            + 2 * (1 - step / 20) * (step / 20) * control[0]
+            + (step / 20) ** 2 * end[0],
+            (1 - step / 20) ** 2 * start[1]
+            + 2 * (1 - step / 20) * (step / 20) * control[1]
+            + (step / 20) ** 2 * end[1],
+        )
+        for step in range(21)
+    ]
+
+
+def _paths_cross(left: list[tuple[float, float]], right: list[tuple[float, float]]) -> bool:
+    def orientation(a, b, c) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    for a, b in zip(left, left[1:]):
+        for c, d in zip(right, right[1:]):
+            if (
+                orientation(a, b, c) * orientation(a, b, d) < -1e-6
+                and orientation(c, d, a) * orientation(c, d, b) < -1e-6
+            ):
+                return True
+    return False
+
+
+def _path_hits_object(points: list[tuple[float, float]], obj: SketchObject) -> bool:
+    x0, y0, x1, y1 = obj.box
+    margin = 6
+    return any(
+        x0 - margin <= x <= x1 + margin and y0 - margin <= y <= y1 + margin for x, y in points
+    )
+
+
 def inspect_model(path: str | Path) -> dict:
     model_path, text = _read(path)
     equations = parse_equations(text)
@@ -218,15 +264,23 @@ def validate_model(path: str | Path) -> dict:
         errors.append(f"duplicate sketch object IDs: {', '.join(duplicate_ids)}")
     known_ids = {obj.object_id for obj in objects}
     for arrow in arrows:
-        missing = [str(value) for value in (arrow.source_id, arrow.target_id) if value not in known_ids]
+        missing = [
+            str(value) for value in (arrow.source_id, arrow.target_id) if value not in known_ids
+        ]
         if missing:
-            errors.append(f"arrow {arrow.object_id} references missing object(s): {', '.join(missing)}")
+            errors.append(
+                f"arrow {arrow.object_id} references missing object(s): {', '.join(missing)}"
+            )
 
     equation_names = {name.replace("_", " ").casefold() for name in names}
     sketch_names = {
-        obj.name.replace("_", " ").casefold() for obj in objects if obj.name and obj.kind != "comment"
+        obj.name.replace("_", " ").casefold()
+        for obj in objects
+        if obj.name and obj.kind != "comment"
     }
-    controls_folded = {name.casefold() for name in {"INITIAL TIME", "FINAL TIME", "TIME STEP", "SAVEPER"}}
+    controls_folded = {
+        name.casefold() for name in {"INITIAL TIME", "FINAL TIME", "TIME STEP", "SAVEPER"}
+    }
     for missing in sorted(sketch_names - equation_names):
         errors.append(f"sketch variable has no equation: {missing}")
     omitted = sorted(equation_names - sketch_names - controls_folded)
@@ -246,10 +300,46 @@ def validate_model(path: str | Path) -> dict:
     for arrow in arrows:
         source = object_map.get(arrow.source_id)
         target = object_map.get(arrow.target_id)
-        if source and target and ((source.x - target.x) ** 2 + (source.y - target.y) ** 2) ** 0.5 > 650:
+        if (
+            source
+            and target
+            and ((source.x - target.x) ** 2 + (source.y - target.y) ** 2) ** 0.5 > 650
+        ):
             long_links += 1
     if long_links:
         warnings.append(f"{long_links} links are longer than 650 sketch pixels")
+
+    routed = [
+        arrow for arrow in arrows if arrow.source_id in object_map and arrow.target_id in object_map
+    ]
+    route_points = {arrow.object_id: _arrow_points(arrow, object_map) for arrow in routed}
+    crossings = 0
+    information_crossings = 0
+    physical_crossings = 0
+    for index, left in enumerate(routed):
+        for right in routed[index + 1 :]:
+            if {left.source_id, left.target_id} & {right.source_id, right.target_id}:
+                continue
+            if _paths_cross(route_points[left.object_id], route_points[right.object_id]):
+                crossings += 1
+                if left.kind == right.kind == "information":
+                    information_crossings += 1
+                else:
+                    physical_crossings += 1
+    if information_crossings:
+        warnings.append(f"{information_crossings} information-link pairs cross")
+    if physical_crossings:
+        warnings.append(f"{physical_crossings} crossings involve a physical pipe")
+
+    route_node_collisions = 0
+    for arrow in routed:
+        for obj in visible:
+            if obj.object_id in {arrow.source_id, arrow.target_id}:
+                continue
+            if _path_hits_object(route_points[arrow.object_id][2:-2], obj):
+                route_node_collisions += 1
+    if route_node_collisions:
+        warnings.append(f"{route_node_collisions} routes pass through unrelated labels or nodes")
 
     return {
         "ok": not errors,
@@ -263,6 +353,10 @@ def validate_model(path: str | Path) -> dict:
             "information_links": sum(arrow.kind == "information" for arrow in arrows),
             "physical_pipes": sum(arrow.kind == "physical" for arrow in arrows),
             "overlaps": len(overlaps),
+            "route_crossings": crossings,
+            "information_route_crossings": information_crossings,
+            "physical_route_crossings": physical_crossings,
+            "route_node_collisions": route_node_collisions,
         },
         "boundary": "Static .mdl audit; Vensim Model Check and Units Check remain authoritative.",
     }

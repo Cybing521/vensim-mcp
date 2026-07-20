@@ -6,6 +6,8 @@ import tempfile
 import unittest
 
 from vensim_mcp.generator import generate_model
+from vensim_mcp.layout import build_scene
+from vensim_mcp.model import ModelSpec
 from vensim_mcp.native import detect_vensim, generate_dss_command
 from vensim_mcp.parser import inspect_model, validate_model
 from vensim_mcp.renderer import render_svg
@@ -24,10 +26,20 @@ class WorkflowTest(unittest.TestCase):
             self.assertTrue(result["ok"], result)
             self.assertEqual(result["metrics"]["physical_pipes"], 4)
             self.assertGreaterEqual(result["metrics"]["information_links"], 10)
+            self.assertEqual(result["metrics"]["overlaps"], 0)
+            self.assertEqual(result["metrics"]["route_node_collisions"], 0)
+            self.assertLessEqual(result["metrics"]["route_crossings"], 11)
+            self.assertLessEqual(result["metrics"]["information_route_crossings"], 7)
             preview = render_svg(model, directory / "market.svg")
             self.assertIn("<svg", preview.read_text(encoding="utf-8"))
             inspected = inspect_model(model)
             self.assertIn("Active Users", {item["name"] for item in inspected["equations"]})
+
+    def test_information_routes_mix_straight_and_curved_links(self) -> None:
+        scene = build_scene(ModelSpec.from_json(SPEC))
+        controls = [route.control for route in scene.routes if route.kind == "information"]
+        self.assertIn(None, controls)
+        self.assertTrue(any(control is not None for control in controls))
 
     def test_duplicate_names_are_rejected(self) -> None:
         data = json.loads(SPEC.read_text(encoding="utf-8"))
